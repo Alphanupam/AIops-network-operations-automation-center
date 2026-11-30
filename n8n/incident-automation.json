@@ -1,0 +1,834 @@
+{
+  "name": "AIOps - Network Incident Detection",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "network-alert",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.2,
+      "position": [
+        0,
+        0
+      ],
+      "id": "32d644e3-3f86-4930-86e8-8d1de79713dc",
+      "name": "Webhook"
+    },
+    {
+      "parameters": {
+        "jsCode": "\nconst input = $input.first().json;\nconst alert = input.body ?? input;\n\n// Validate required fields\nconst requiredFields = [\n    'event_id',\n    'device_name',\n    'device_type',\n    'device_category',\n    'project_name',\n    'ip_address',\n    'alert_type',\n    'severity',\n    'status',\n    'source',\n    'event_time'\n];\n\nfor (const field of requiredFields) {\n    if (\n        alert[field] === undefined ||\n        alert[field] === null ||\n        String(alert[field]).trim() === ''\n    ) {\n        throw new Error(`Missing required field: ${field}`);\n    }\n}\n\n// Normalize timestamp to IST\nfunction toIST(value) {\n    const text = String(value);\n\n    if (!/(Z|[+-]\\d{2}:\\d{2})$/i.test(text)) {\n        throw new Error(`Timezone missing: ${text}`);\n    }\n\n    const date = new Date(text);\n\n    if (Number.isNaN(date.getTime())) {\n        throw new Error(`Invalid timestamp: ${text}`);\n    }\n\n    return new Date(\n        date.getTime() + 330 * 60 * 1000\n    ).toISOString().slice(0, 23) + '+05:30';\n}\n\n// Normalize incoming values\nconst deviceName = String(alert.device_name).trim();\nconst deviceType = String(alert.device_type).toLowerCase();\nconst deviceCategory = String(alert.device_category).toLowerCase();\nconst deviceStatus = String(alert.status).toUpperCase();\nconst alertType = String(alert.alert_type).toUpperCase();\nconst severity = String(alert.severity).toLowerCase();\n\nif (!['UP', 'DOWN', 'DEGRADED'].includes(deviceStatus)) {\n    throw new Error(`Invalid device status: ${deviceStatus}`);\n}\n\n// Identify recovery\nconst isRecovery = deviceStatus === 'UP';\n\n// Assign priority\nconst priorityMap = {\n    critical: 'P1',\n    high: 'P2',\n    warning: 'P3',\n    information: 'P4',\n    informational: 'P4'\n};\n\nlet priority = priorityMap[severity];\n\nif (!priority) {\n    throw new Error(`Invalid severity: ${severity}`);\n}\n\nif (!isRecovery) {\n    if (\n        alertType === 'CORE_NETWORK_OUTAGE' ||\n        (\n            deviceCategory === 'database_server' &&\n            deviceStatus === 'DOWN'\n        )\n    ) {\n        priority = 'P1';\n    } else if (\n        deviceCategory === 'core_switch' &&\n        deviceStatus === 'DOWN'\n    ) {\n        priority = 'P2';\n    }\n}\n\n// Generate incident identifiers\nconst eventId = String(alert.event_id).trim();\n\nlet problemEventId = alert.problem_event_id;\n\nif (\n    problemEventId === undefined ||\n    problemEventId === null ||\n    String(problemEventId).trim() === '' ||\n    String(problemEventId) === 'null'\n) {\n    problemEventId = isRecovery ? null : eventId;\n} else {\n    problemEventId = String(problemEventId).trim();\n}\n\nif (isRecovery && !problemEventId) {\n    throw new Error('Recovery requires problem_event_id');\n}\n\nconst incidentId = `INC-${problemEventId}`;\n\n// Normalize timestamps\nconst eventTime = toIST(alert.event_time);\nconst detectedAt = toIST(new Date().toISOString());\n\n// Prepare incident payload\nreturn [\n    {\n        json: {\n            incident_id: incidentId,\n            event_id: eventId,\n            problem_event_id: problemEventId,\n\n            device_name: deviceName,\n            device_type: deviceType,\n            device_category: deviceCategory,\n\n            project_name: alert.project_name,\n            ip_address: alert.ip_address,\n\n            alert_type: alertType,\n            severity: severity,\n            priority: priority,\n\n            device_status: deviceStatus,\n            incident_status: isRecovery\n                ? 'RECOVERY_REPORTED'\n                : 'NEW',\n\n            is_recovery: isRecovery,\n\n            description:\n                `${deviceName} (${deviceCategory}) ` +\n                `in ${alert.project_name}: ${alertType}`,\n\n            source: alert.source,\n            event_name: alert.event_name ?? alertType,\n\n            zabbix_event_id:\n                alert.zabbix_event_id ?? null,\n\n            zabbix_recovery_id:\n                alert.zabbix_recovery_id ?? null,\n\n            event_time: eventTime,\n            detected_at: detectedAt,\n            timezone: 'Asia/Kolkata',\n\n            automation_status: 'PROCESSED'\n        }\n    }\n];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        224,
+        0
+      ],
+      "id": "5113bde2-b9a1-4b65-a6f1-7fa04c3a7170",
+      "name": "Validate and Classify Incident"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        4128,
+        32
+      ],
+      "id": "4e78ca0c-98df-4e41-b1b7-b84ec878ffe0",
+      "name": "Respond to Webhook"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "\nINSERT INTO incident_events (\n    event_id,\n    problem_event_id,\n    device_name,\n    project_name,\n    alert_type,\n    severity,\n    priority,\n    device_status,\n    is_recovery,\n    source,\n    event_time,\n    detected_at,\n    raw_payload,\n    processing_status,\n    delivery_count\n)\nVALUES (\n    $1, $2, $3, $4, $5,\n    $6, $7, $8, $9, $10,\n    $11, $12,\n    CONVERT(FROM_BASE64($13) USING utf8mb4),\n    'RECEIVED',\n    1\n)\nON DUPLICATE KEY UPDATE\n    delivery_count = delivery_count + 1;\n",
+        "options": {
+          "queryReplacement": "=\n{{ $json.event_id }},{{ $json.problem_event_id }},{{ $json.device_name }},{{ $json.project_name }},{{ $json.alert_type }},{{ $json.severity }},{{ $json.priority }},{{ $json.device_status }},{{ $json.is_recovery ? 1 : 0 }},{{ $json.source }},{{ $json.event_time.slice(0, 23).replace('T', ' ') }},{{ $json.detected_at.slice(0, 23).replace('T', ' ') }},{{ JSON.stringify($json).base64Encode() }}\n"
+        }
+      },
+      "type": "n8n-nodes-base.mySql",
+      "typeVersion": 2.5,
+      "position": [
+        464,
+        0
+      ],
+      "id": "46d06319-b201-4b43-9fe9-f1b497d416e5",
+      "name": "Process Incident in MySQL",
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "jsCode": "\nconst alert = $('Validate and Classify Incident')\n    .first().json;\n\nconst event = $input.first().json;\n\n// Verify stored event\nif (\n    !event.event_id ||\n    String(event.event_id) !== String(alert.event_id)\n) {\n    throw new Error(\n        'Database event registration could not be verified'\n    );\n}\n\nconst deliveryCount = Number(event.delivery_count);\n\nif (\n    !Number.isInteger(deliveryCount) ||\n    deliveryCount < 1\n) {\n    throw new Error('Invalid event delivery count');\n}\n\nlet action;\nlet processingResult;\nlet status;\n\nif (event.processing_status === 'PROCESSED') {\n\n    action = 'SKIP';\n    processingResult = 'DUPLICATE_SUPPRESSED';\n    status = 'SKIPPED';\n\n} else if (\n    deliveryCount > 1 ||\n    event.processing_status !== 'RECEIVED'\n) {\n\n    action = 'SKIP';\n    processingResult = 'PENDING_RECONCILIATION';\n    status = 'PENDING_RECONCILIATION';\n\n} else if (alert.is_recovery) {\n\n    action = 'RESOLVE_TICKET';\n    processingResult = 'RECOVERY_RECEIVED';\n    status = 'PROCESSING';\n\n} else {\n\n    action = 'CREATE_TICKET';\n    processingResult = 'NEW_INCIDENT';\n    status = 'PROCESSING';\n}\n\nreturn [{\n    json: {\n        ...alert,\n\n        incident_id:\n            event.incident_id ?? alert.incident_id,\n\n        delivery_count: deliveryCount,\n\n        processing_status: event.processing_status,\n\n        processing_result: processingResult,\n\n        database_status: 'SUCCESS',\n\n        automation_status: status,\n\n        status,\n\n        action\n    }\n}];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        912,
+        0
+      ],
+      "id": "4f0fb9fd-67f8-43f2-b8fe-3a55747e06a5",
+      "name": "Normalize Database Response"
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 4
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "CREATE_TICKET",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    },
+                    "id": "c00fa7da-561b-4bf9-a985-0b88f2e984d0"
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Create Ticket"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 4
+                },
+                "conditions": [
+                  {
+                    "id": "8a4ace08-4223-450c-b228-ec18871d3775",
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "RESOLVE_TICKET",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals",
+                      "name": "filter.operator.equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Resolve Ticket"
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra",
+          "allMatchingOutputs": false
+        }
+      },
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.5,
+      "position": [
+        1152,
+        -16
+      ],
+      "id": "a47ae99b-4a66-4198-babb-597021adbbe5",
+      "name": "Route Incident Action"
+    },
+    {
+      "parameters": {
+        "jsCode": "\nconst incident = $input.first().json;\n\nconst category = incident.device_category;\nconst alertType = incident.alert_type;\nconst project = incident.project_name;\n\n// Default assignment\nlet categoryId = 10;\nlet categoryName = 'Other Infrastructure Incident';\nlet groupId = 1;\nlet groupName = 'NOC Team';\n\n// Incident classification\nif (alertType.includes('CPU')) {\n\n    categoryId = 4;\n    categoryName = 'High CPU Utilization';\n\n} else if (alertType.includes('DISK')) {\n\n    categoryId = 5;\n    categoryName = 'High Disk Utilization';\n\n} else if (alertType.includes('MEMORY')) {\n\n    categoryId = 6;\n    categoryName = 'High Memory Utilization';\n\n} else if (alertType.includes('LATENCY')) {\n\n    categoryId = 7;\n    categoryName = 'Network Latency';\n    groupId = 2;\n    groupName = 'Network Support';\n\n} else if (alertType.includes('PACKET_LOSS')) {\n\n    categoryId = 8;\n    categoryName = 'Packet Loss';\n    groupId = 2;\n    groupName = 'Network Support';\n\n} else if (category === 'database_server') {\n\n    categoryId = 3;\n    categoryName = 'Database Outage';\n    groupId = 4;\n    groupName = 'Database Support';\n\n} else if (\n    category === 'application_server' ||\n    category === 'web_server'\n) {\n\n    categoryId = 2;\n    categoryName = 'Application Outage';\n    groupId = 3;\n    groupName = 'Application Support';\n\n} else if (\n    alertType === 'CORE_NETWORK_OUTAGE' ||\n    incident.device_type === 'switch' ||\n    incident.device_type === 'router'\n) {\n\n    categoryId = 1;\n    categoryName = 'Network Outage';\n    groupId = 2;\n    groupName = 'Network Support';\n\n    if (project === 'Project Alpha') {\n        groupId = 5;\n        groupName = 'Project Alpha Support';\n    } else if (project === 'Project Beta') {\n        groupId = 6;\n        groupName = 'Project Beta Support';\n    }\n\n} else if (incident.device_status === 'DOWN') {\n\n    categoryId = 9;\n    categoryName = 'Device Unreachable';\n}\n\n// GLPI priority mapping\nconst priorityMap = {\n    P1: 5,\n    P2: 4,\n    P3: 3,\n    P4: 2\n};\n\nconst glpiPriority =\n    priorityMap[incident.priority] ?? 3;\n\n// Escape HTML for GLPI ticket content\nfunction escapeHtml(value) {\n    return String(value ?? '')\n        .replace(/&/g, '&amp;')\n        .replace(/</g, '&lt;')\n        .replace(/>/g, '&gt;')\n        .replace(/\"/g, '&quot;')\n        .replace(/'/g, '&#39;');\n}\n\nfunction makeList(items) {\n    if (!Array.isArray(items) || !items.length) {\n        return '<p>Not available</p>';\n    }\n\n    return '<ol>' + items.map(item =>\n        `<li>${escapeHtml(item)}</li>`\n    ).join('') + '</ol>';\n}\n\n// Ticket title\nconst title =\n    `[${incident.priority}] ` +\n    `[${incident.incident_id}] ` +\n    `${incident.device_name} - ${categoryName}`;\n\n// Basic incident information\nlet description = `\n<h2>Incident Information</h2>\n\n<p><b>Incident ID:</b>\n${escapeHtml(incident.incident_id)}</p>\n\n<p><b>Device:</b>\n${escapeHtml(incident.device_name)}</p>\n\n<p><b>Device Type:</b>\n${escapeHtml(incident.device_type)}</p>\n\n<p><b>Project:</b>\n${escapeHtml(project)}</p>\n\n<p><b>IP Address:</b>\n${escapeHtml(incident.ip_address)}</p>\n\n<p><b>Alert:</b>\n${escapeHtml(alertType)}</p>\n\n<p><b>Event:</b>\n${escapeHtml(incident.event_name)}</p>\n\n<p><b>Severity:</b>\n${escapeHtml(incident.severity)}</p>\n\n<p><b>Priority:</b>\n${escapeHtml(incident.priority)}</p>\n\n<p><b>Status:</b>\n${escapeHtml(incident.device_status)}</p>\n\n<p><b>Event Time:</b>\n${escapeHtml(incident.event_time)}</p>\n\n<p><b>Recommended Support Group:</b>\n${escapeHtml(groupName)}</p>\n\n<p><b>Monitoring Source:</b> Zabbix</p>\n\n<hr>\n<h2>AI Incident Diagnosis</h2>\n`;\n\n// Include AI diagnosis if available\nif (\n    incident.ai_status === 'SUCCESS' &&\n    incident.ai_diagnosis\n) {\n    const ai = incident.ai_diagnosis;\n\n    description += `\n    <h3>Incident Summary</h3>\n    <p>${escapeHtml(ai.summary)}</p>\n\n    <h3>Probable Root Causes</h3>\n    <ul>\n    ${ai.probable_root_causes.map(cause => `\n        <li>\n        <b>${escapeHtml(cause.cause)}</b>\n        (${escapeHtml(cause.likelihood)})\n        <br>\n        ${escapeHtml(cause.reasoning)}\n        </li>\n    `).join('')}\n    </ul>\n\n    <h3>Potential Business Impact</h3>\n    <p><b>Level:</b>\n    ${escapeHtml(ai.business_impact.level)}</p>\n\n    <p>${escapeHtml(\n        ai.business_impact.description\n    )}</p>\n\n    <h3>Troubleshooting Steps</h3>\n    ${makeList(ai.troubleshooting_steps)}\n\n    <h3>Recommended Remediation</h3>\n    ${makeList(ai.recommended_remediation)}\n\n    <h3>Preventive Measures</h3>\n    ${makeList(ai.preventive_measures)}\n\n    <h3>Additional Evidence Required</h3>\n    ${makeList(ai.additional_evidence_required)}\n\n    <h3>Escalation</h3>\n    <p><b>Required:</b>\n    ${ai.escalation.required ? 'Yes' : 'No'}</p>\n\n    <p><b>Recommended Team:</b>\n    ${escapeHtml(ai.escalation.recommended_team)}</p>\n\n    <p>${escapeHtml(ai.escalation.reason)}</p>\n\n    <hr>\n    <p><b>Diagnosis Status:</b> UNVERIFIED</p>\n    <p>AI-generated recommendations require\n    human verification and approval.</p>\n    `;\n\n} else {\n\n    description += `\n    <p>AI diagnosis is currently unavailable.\n    Manual investigation is required.</p>\n    `;\n}\n\nreturn [{\n    json: {\n        ...incident,\n\n        glpi_category_id: categoryId,\n        glpi_category_name: categoryName,\n\n        glpi_group_id: groupId,\n        glpi_group_name: groupName,\n\n        glpi_priority: glpiPriority,\n\n        glpi_ticket_title: title,\n        glpi_ticket_description: description,\n\n        glpi_requester_id: 7,\n        glpi_entity_id: 0,\n        glpi_ticket_type: 1,\n\n        glpi_action: 'CREATE_TICKET'\n    }\n}];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2288,
+        -240
+      ],
+      "id": "1986f137-d0a3-44b6-ade0-859efd431e9f",
+      "name": "Prepare GLPI Ticket"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://aiops-glpi/api.php/token",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpCustomAuth",
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "grant_type",
+              "value": "password"
+            },
+            {
+              "name": "scope",
+              "value": "api"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        2512,
+        -240
+      ],
+      "id": "9649a690-8367-4856-b38c-9af7d2c5202b",
+      "name": "Get GLPI Access Token",
+      "retryOnFail": true
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://aiops-glpi/api.php/v2/Assistance/Ticket",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $('Get GLPI Access Token').first().json.access_token }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "=\n{{ JSON.stringify({\n    name: $('Prepare GLPI Ticket').first().json.glpi_ticket_title,\n\n    content: $('Prepare GLPI Ticket').first().json.glpi_ticket_description,\n\n    type: 1,\n\n    category: {\n        id: $('Prepare GLPI Ticket').first().json.glpi_category_id\n    },\n\n    user_recipient: {\n        id: $('Prepare GLPI Ticket').first().json.glpi_requester_id\n    },\n\n    urgency: $('Prepare GLPI Ticket').first().json.glpi_priority,\n\n    impact: $('Prepare GLPI Ticket').first().json.glpi_priority,\n\n    priority: $('Prepare GLPI Ticket').first().json.glpi_priority\n}) }}\n",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        2768,
+        -240
+      ],
+      "id": "a651a52e-d5bd-4cec-897c-6ea2756accdc",
+      "name": "Create GLPI Ticket",
+      "retryOnFail": false
+    },
+    {
+      "parameters": {
+        "jsCode": "\nconst response = $input.first().json;\n\nconst incident = $('Prepare GLPI Ticket')\n    .first().json;\n\nconst ticketId = Number(\n    response.id ??\n    response.data?.id ??\n    response.body?.id\n);\n\nif (\n    !Number.isSafeInteger(ticketId) ||\n    ticketId <= 0\n) {\n    throw new Error(\n        'Valid GLPI ticket ID not found'\n    );\n}\n\nreturn [{\n    json: {\n        ...incident,\n\n        glpi_ticket_id: ticketId,\n\n        glpi_ticket_status: 'CREATED',\n\n        glpi_sync_status: 'SUCCESS',\n\n        glpi_ticket_url:\n            `http://localhost:8082/front/ticket.form.php?id=${ticketId}`,\n\n        processing_result: 'INCIDENT_CREATED'\n    }\n}];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3008,
+        -240
+      ],
+      "id": "4da99a75-9389-4491-b74c-10587bef42a4",
+      "name": "Extract GLPI Ticket ID"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "\nUPDATE incidents i\n\nJOIN incident_events e\n    ON e.source = i.source\n    AND e.problem_event_id = i.problem_event_id\n\nLEFT JOIN devices d\n    ON d.device_name = i.device_name\n    AND i.alert_type <> 'CORE_NETWORK_OUTAGE'\n    AND (\n        d.last_checked_at IS NULL\n        OR d.last_checked_at <= e.event_time\n    )\n\nSET\n    i.glpi_ticket_id = $1,\n\n    i.ai_diagnosis =\n        CONVERT(FROM_BASE64($2) USING utf8mb4),\n\n    e.incident_id = i.incident_id,\n\n    e.processing_status = 'PROCESSED',\n\n    d.observed_status = e.device_status,\n\n    d.current_status = e.device_status,\n\n    d.last_status_change = e.event_time,\n\n    d.last_checked_at = e.event_time\n\nWHERE i.incident_id = $3\n\nAND e.event_id = $4\n\nAND e.source = $5\n\nAND e.is_recovery = 0\n\nAND (\n    i.glpi_ticket_id IS NULL\n    OR i.glpi_ticket_id = $6\n);\n",
+        "options": {
+          "queryReplacement": "=\n{{ $json.glpi_ticket_id }},{{ JSON.stringify($json.ai_diagnosis ?? {diagnosis_status: 'UNAVAILABLE', ai_status: $json.ai_status, error: $json.ai_error ?? null}).base64Encode() }},{{ $json.incident_id }},{{ $json.event_id }},{{ $json.source }},{{ $json.glpi_ticket_id }}\n"
+        }
+      },
+      "type": "n8n-nodes-base.mySql",
+      "typeVersion": 2.5,
+      "position": [
+        3232,
+        -240
+      ],
+      "id": "8d6aeea9-8af7-4c4f-8fae-ce7bb023957f",
+      "name": "Save GLPI Ticket ID",
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "jsCode": "\nconst incident = $('Extract GLPI Ticket ID')\n    .first().json;\n\nconst database = $input.first().json;\n\nif (database.incident_id !== incident.incident_id) {\n    throw new Error(\n        'Incident database verification failed'\n    );\n}\n\nif (\n    Number(database.glpi_ticket_id) !==\n    Number(incident.glpi_ticket_id)\n) {\n    throw new Error(\n        'GLPI ticket ID verification failed'\n    );\n}\n\nif (database.processing_status !== 'PROCESSED') {\n    throw new Error(\n        'Incident event was not marked as processed'\n    );\n}\n\nif (database.ai_diagnosis == null) {\n    throw new Error(\n        'AI diagnosis storage verification failed'\n    );\n}\n\nreturn [{\n    json: {\n        status: 'SUCCESS',\n\n        processing_result: 'INCIDENT_CREATED',\n\n        incident_id: incident.incident_id,\n        event_id: incident.event_id,\n        problem_event_id: incident.problem_event_id,\n\n        device_name: incident.device_name,\n        device_type: incident.device_type,\n        device_category: incident.device_category,\n\n        project_name: incident.project_name,\n        ip_address: incident.ip_address,\n\n        alert_type: incident.alert_type,\n        severity: incident.severity,\n        priority: incident.priority,\n\n        device_status: incident.device_status,\n        incident_status: database.incident_status,\n\n        glpi_ticket_id: incident.glpi_ticket_id,\n        glpi_ticket_url: incident.glpi_ticket_url,\n        glpi_ticket_status: 'CREATED',\n        glpi_sync_status: 'SUCCESS',\n\n        glpi_category: incident.glpi_category_name,\n\n        recommended_support_group:\n            incident.glpi_group_name,\n\n        ai_status: incident.ai_status,\n        ai_diagnosis: incident.ai_diagnosis,\n\n        delivery_count:\n            Number(database.delivery_count),\n\n        database_status: 'VERIFIED',\n\n        automation_status: 'PROCESSED',\n\n        event_time: incident.event_time,\n        source: incident.source,\n        timezone: incident.timezone,\n\n        message:\n            'Incident registered and GLPI ticket created successfully'\n    }\n}];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3664,
+        -240
+      ],
+      "id": "eee8bf8a-4472-4f52-9404-ca3225fd247a",
+      "name": "Prepare Ticket Creation Response"
+    },
+    {
+      "parameters": {
+        "method": "PATCH",
+        "url": "=\n{{ 'http://aiops-glpi/api.php/v2/Assistance/Ticket/' + $('Retrieve GLPI Ticket ID').first().json.glpi_ticket_id }}\n",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $('Get GLPI Recovery Token').first().json.access_token }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{\n    \"status\": 5\n}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        2064,
+        112
+      ],
+      "id": "15f98e5d-f713-4a3a-8db6-4e0c86c32eb9",
+      "name": "Resolve GLPI Ticket",
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "\nSELECT\n    incident_id,\n    problem_event_id,\n    device_name,\n    device_type,\n    device_category,\n    project_name,\n    ip_address,\n    alert_type,\n    priority,\n    device_status,\n    incident_status,\n    glpi_ticket_id,\n    opened_at,\n    resolved_at,\n    source\n\nFROM incidents\n\nWHERE problem_event_id = $1\nAND source = $2\nAND device_name = $3\nAND opened_at <= $4\n\nLIMIT 1;\n",
+        "options": {
+          "queryReplacement": "=\n{{ $json.problem_event_id }},{{ $json.source }},{{ $json.device_name }},{{ $json.event_time.slice(0, 23).replace('T', ' ') }}\n"
+        }
+      },
+      "type": "n8n-nodes-base.mySql",
+      "typeVersion": 2.5,
+      "position": [
+        1376,
+        128
+      ],
+      "id": "1733d597-c408-4241-a8cf-c92bb973b568",
+      "name": "Retrieve GLPI Ticket ID",
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "jsCode": "\nconst recovery = $('Normalize Database Response')\n    .first().json;\n\nconst incident = $('Retrieve GLPI Ticket ID')\n    .first().json;\n\nconst database = $input.first().json;\n\nconst querySuccess =\n    database.success === true ||\n    Number(database.affectedRows) > 0;\n\nconst databaseUpdated =\n    Number(database.affectedRows) > 0;\n\nreturn [{\n    json: {\n        status: querySuccess\n            ? 'SUCCESS'\n            : 'PENDING_VERIFICATION',\n\n        processing_result: databaseUpdated\n            ? 'INCIDENT_RESOLVED'\n            : querySuccess\n                ? 'RECOVERY_ACCEPTED'\n                : 'RECOVERY_REQUIRES_VERIFICATION',\n\n        incident_id: incident.incident_id,\n        event_id: recovery.event_id,\n        problem_event_id: incident.problem_event_id,\n\n        device_name: incident.device_name,\n        device_category: incident.device_category,\n        project_name: incident.project_name,\n\n        alert_type: incident.alert_type,\n        priority: incident.priority,\n\n        device_status: 'UP',\n\n        incident_status: databaseUpdated\n            ? 'RESOLVED'\n            : 'UNVERIFIED',\n\n        glpi_ticket_id: incident.glpi_ticket_id,\n\n        glpi_ticket_status: 'SOLVED_REQUEST_ACCEPTED',\n\n        glpi_ticket_url:\n            `http://localhost:8082/front/ticket.form.php?id=${incident.glpi_ticket_id}`,\n\n        recovery_time: recovery.event_time,\n\n        database_status: databaseUpdated\n            ? 'UPDATED'\n            : querySuccess\n                ? 'QUERY_EXECUTED'\n                : 'UNVERIFIED',\n\n        timezone: 'Asia/Kolkata',\n\n        message: querySuccess\n            ? 'Recovery request processed successfully'\n            : 'Recovery requires verification'\n    }\n}];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2512,
+        112
+      ],
+      "id": "b6ca6fba-9915-47d3-907f-985c54046d5b",
+      "name": "Prepare Recovery Response"
+    },
+    {
+      "parameters": {
+        "jsCode": "\nconst recovery = $('Normalize Database Response')\n    .first().json;\n\nconst incident = $input.first().json;\n\nconst incidentExists = Boolean(incident.incident_id);\n\nconst alreadyResolved = [\n    'RESOLVED',\n    'CLOSED'\n].includes(incident.incident_status);\n\nlet result;\nlet message;\n\nif (!incidentExists) {\n\n    result = 'INCIDENT_NOT_FOUND';\n\n    message =\n        'No matching incident found for recovery event';\n\n} else if (alreadyResolved) {\n\n    result = 'ALREADY_RESOLVED';\n\n    message =\n        'The incident has already been resolved';\n\n} else {\n\n    result = 'GLPI_TICKET_NOT_LINKED';\n\n    message =\n        'Incident exists but has no valid GLPI ticket link';\n}\n\nreturn [{\n    json: {\n        status: alreadyResolved\n            ? 'SKIPPED'\n            : 'PENDING_RECONCILIATION',\n\n        processing_result: result,\n\n        incident_id:\n            incident.incident_id ??\n            recovery.incident_id,\n\n        event_id: recovery.event_id,\n\n        problem_event_id:\n            recovery.problem_event_id,\n\n        device_name: recovery.device_name,\n\n        project_name: recovery.project_name,\n\n        device_status: recovery.device_status,\n\n        glpi_ticket_id:\n            incident.glpi_ticket_id ?? null,\n\n        recovery_time: recovery.event_time,\n\n        message\n    }\n}];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1840,
+        336
+      ],
+      "id": "390ecdbc-fe70-44f6-960e-6f08fa4de4b5",
+      "name": "Handle Missing Ticket"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://aiops-glpi/api.php/token",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpCustomAuth",
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "grant_type",
+              "value": "password"
+            },
+            {
+              "name": "scope",
+              "value": "api"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        1840,
+        112
+      ],
+      "id": "3ac9186e-b99b-4ead-8040-af89b3d2e1f4",
+      "name": "Get GLPI Recovery Token",
+      "retryOnFail": true
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "\nSELECT\n    i.incident_id,\n    i.glpi_ticket_id,\n    i.incident_status,\n    i.priority,\n    i.ai_diagnosis,\n    e.event_id,\n    e.processing_status,\n    e.delivery_count\n\nFROM incidents i\n\nJOIN incident_events e\n    ON e.incident_id = i.incident_id\n    AND e.source = i.source\n\nWHERE i.incident_id = $1\nAND e.event_id = $2\nAND e.source = $3\n\nLIMIT 1;\n",
+        "options": {
+          "queryReplacement": "=\n{{ $('Extract GLPI Ticket ID').first().json.incident_id }},{{ $('Extract GLPI Ticket ID').first().json.event_id }},{{ $('Extract GLPI Ticket ID').first().json.source }}\n"
+        }
+      },
+      "type": "n8n-nodes-base.mySql",
+      "typeVersion": 2.5,
+      "position": [
+        3440,
+        -240
+      ],
+      "id": "66a9e2c2-c3a2-4226-9e49-c2b831e8e303",
+      "name": "Verify GLPI Ticket Link",
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "c01c2ef5-a42b-4664-a09a-4129ec8df7f5",
+              "leftValue": "=\n{{ Boolean($json.incident_id) && Number($json.glpi_ticket_id) > 0 && ['OPEN', 'ACKNOWLEDGED', 'IN_PROGRESS'].includes($json.incident_status) }}\n",
+              "rightValue": 0,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        1568,
+        208
+      ],
+      "id": "1651a9ee-3b14-4c0b-83d4-5927e70c0483",
+      "name": "Check Ticket Link"
+    },
+    {
+      "parameters": {
+        "model": "openai/gpt-oss-120b",
+        "options": {
+          "temperature": 0.2
+        }
+      },
+      "type": "@n8n/n8n-nodes-langchain.lmChatGroq",
+      "typeVersion": 1,
+      "position": [
+        1696,
+        -32
+      ],
+      "id": "8fcbeafc-8c27-4ff9-a910-eb91d235c270",
+      "name": "Groq Chat Model"
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=\nYou are an experienced Network Operations Center (NOC) engineer specializing in infrastructure monitoring, network troubleshooting, application support and incident management.\n\nAnalyze the following incident detected by Zabbix.\n\nINCIDENT DETAILS\n\nIncident ID:\n{{ $('Normalize Database Response').first().json.incident_id }}\n\nDevice Name:\n{{ $('Normalize Database Response').first().json.device_name }}\n\nDevice Type:\n{{ $('Normalize Database Response').first().json.device_type }}\n\nDevice Category:\n{{ $('Normalize Database Response').first().json.device_category }}\n\nProject:\n{{ $('Normalize Database Response').first().json.project_name }}\n\nIP Address:\n{{ $('Normalize Database Response').first().json.ip_address }}\n\nAlert Type:\n{{ $('Normalize Database Response').first().json.alert_type }}\n\nSeverity:\n{{ $('Normalize Database Response').first().json.severity }}\n\nPriority:\n{{ $('Normalize Database Response').first().json.priority }}\n\nDevice Status:\n{{ $('Normalize Database Response').first().json.device_status }}\n\nEvent Name:\n{{ $('Normalize Database Response').first().json.event_name }}\n\nEvent Time:\n{{ $('Normalize Database Response').first().json.event_time }}\n\nTASK\n\n1. Summarize the incident.\n2. Identify up to three probable root causes.\n3. Explain the potential business impact.\n4. Provide ordered troubleshooting steps.\n5. Recommend safe remediation actions.\n6. Suggest preventive measures.\n7. Identify additional evidence required.\n8. Recommend the appropriate escalation team.\n\nRULES\n\n- Use only the supplied incident information.\n- Do not invent logs, metrics or confirmed failures.\n- Treat root causes as hypotheses.\n- Do not claim that downstream devices are unavailable without evidence.\n- Prioritize non-destructive diagnostic steps.\n- Remediation requires human approval.\n- Keep recommendations practical and concise.\n- Return valid JSON only.\n- Do not include markdown or code fences.\n\nOUTPUT FORMAT\n\n{\n  \"incident_id\": \"{{ $('Normalize Database Response').first().json.incident_id }}\",\n  \"summary\": \"\",\n  \"probable_root_causes\": [\n    {\n      \"cause\": \"\",\n      \"likelihood\": \"HIGH\",\n      \"reasoning\": \"\"\n    }\n  ],\n  \"business_impact\": {\n    \"level\": \"HIGH\",\n    \"description\": \"\"\n  },\n  \"troubleshooting_steps\": [],\n  \"recommended_remediation\": [],\n  \"preventive_measures\": [],\n  \"additional_evidence_required\": [],\n  \"escalation\": {\n    \"required\": true,\n    \"recommended_team\": \"\",\n    \"reason\": \"\"\n  },\n  \"diagnosis_status\": \"UNVERIFIED\",\n  \"human_approval_required\": true\n}\n",
+        "batching": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.chainLlm",
+      "typeVersion": 1.9,
+      "position": [
+        1696,
+        -240
+      ],
+      "id": "42857a3c-448f-4582-ab59-0488bb356086",
+      "name": "AI Incident Diagnosis",
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "\nconst incident = $('Normalize Database Response')\n    .first().json;\n\nconst response = $input.first().json;\n\nlet diagnosis = null;\nlet aiStatus = 'FAILED';\nlet aiError = null;\n\nfunction isObject(value) {\n    return value !== null &&\n        typeof value === 'object' &&\n        !Array.isArray(value);\n}\n\ntry {\n    if (response.error) {\n        throw new Error(\n            response.error.message ??\n            String(response.error)\n        );\n    }\n\n    let raw = response.text ??\n              response.output ??\n              response.response;\n\n    if (!raw) {\n        throw new Error('Empty AI response');\n    }\n\n    if (typeof raw === 'string') {\n        raw = raw.trim()\n            .replace(/^```(?:json)?\\s*/i, '')\n            .replace(/\\s*```$/, '');\n\n        diagnosis = JSON.parse(raw);\n    } else {\n        diagnosis = raw;\n    }\n\n    if (!isObject(diagnosis)) {\n        throw new Error('Invalid diagnosis object');\n    }\n\n    if (diagnosis.incident_id !== incident.incident_id) {\n        throw new Error('Incident ID mismatch');\n    }\n\n    if (\n        typeof diagnosis.summary !== 'string' ||\n        !diagnosis.summary.trim()\n    ) {\n        throw new Error('Invalid incident summary');\n    }\n\n    if (\n        !Array.isArray(diagnosis.probable_root_causes) ||\n        !diagnosis.probable_root_causes.every(cause =>\n            isObject(cause) &&\n            typeof cause.cause === 'string' &&\n            typeof cause.likelihood === 'string' &&\n            typeof cause.reasoning === 'string'\n        )\n    ) {\n        throw new Error('Invalid probable root causes');\n    }\n\n    const arrayFields = [\n        'troubleshooting_steps',\n        'recommended_remediation',\n        'preventive_measures',\n        'additional_evidence_required'\n    ];\n\n    for (const field of arrayFields) {\n        if (\n            !Array.isArray(diagnosis[field]) ||\n            !diagnosis[field].every(\n                item => typeof item === 'string'\n            )\n        ) {\n            throw new Error(\n                `Invalid AI field: ${field}`\n            );\n        }\n    }\n\n    if (\n        !isObject(diagnosis.business_impact) ||\n        typeof diagnosis.business_impact.level !== 'string' ||\n        typeof diagnosis.business_impact.description !== 'string'\n    ) {\n        throw new Error('Invalid business impact');\n    }\n\n    if (\n        !isObject(diagnosis.escalation) ||\n        typeof diagnosis.escalation.required !== 'boolean' ||\n        typeof diagnosis.escalation.recommended_team !== 'string' ||\n        typeof diagnosis.escalation.reason !== 'string'\n    ) {\n        throw new Error('Invalid escalation details');\n    }\n\n    diagnosis.diagnosis_status = 'UNVERIFIED';\n    diagnosis.human_approval_required = true;\n\n    diagnosis.ai_provider = 'Groq';\n    diagnosis.ai_model = 'openai/gpt-oss-120b';\n\n    diagnosis.generated_at = new Date(\n        Date.now() + 330 * 60 * 1000\n    ).toISOString().slice(0, 23) + '+05:30';\n\n    aiStatus = 'SUCCESS';\n\n} catch (error) {\n\n    diagnosis = null;\n    aiError = error.message;\n}\n\nreturn [{\n    json: {\n        ...incident,\n        ai_diagnosis: diagnosis,\n        ai_status: aiStatus,\n        ai_error: aiError\n    }\n}];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2064,
+        -240
+      ],
+      "id": "a55c13f1-fc00-44db-9021-3c486b9aa621",
+      "name": "Validate AI Diagnosis"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "\nINSERT INTO incidents (\n    incident_id,\n    problem_event_id,\n    device_name,\n    device_type,\n    device_category,\n    project_name,\n    ip_address,\n    alert_type,\n    severity,\n    priority,\n    device_status,\n    incident_status,\n    description,\n    source,\n    opened_at,\n    detected_at\n)\nVALUES (\n    $1, $2, $3, $4,\n    $5, $6, $7, $8,\n    $9, $10, $11, 'OPEN',\n    CONVERT(FROM_BASE64($12) USING utf8mb4),\n    $13, $14, $15\n);\n",
+        "options": {
+          "queryReplacement": "=\n{{ $json.incident_id }},{{ $json.problem_event_id }},{{ $json.device_name }},{{ $json.device_type }},{{ $json.device_category }},{{ $json.project_name }},{{ $json.ip_address }},{{ $json.alert_type }},{{ $json.severity }},{{ $json.priority }},{{ $json.device_status }},{{ $json.description.base64Encode() }},{{ $json.source }},{{ $json.event_time.slice(0, 23).replace('T', ' ') }},{{ $json.detected_at.slice(0, 23).replace('T', ' ') }}\n"
+        }
+      },
+      "type": "n8n-nodes-base.mySql",
+      "typeVersion": 2.5,
+      "position": [
+        1376,
+        -128
+      ],
+      "id": "e9744361-4bd3-4033-8ff3-688f21155c09",
+      "name": "Register Incident",
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "\nUPDATE incidents i\n\nJOIN incident_events e\n    ON e.source = i.source\n    AND e.problem_event_id = i.problem_event_id\n\nLEFT JOIN devices d\n    ON d.device_name = i.device_name\n    AND i.alert_type <> 'CORE_NETWORK_OUTAGE'\n    AND (\n        d.last_checked_at IS NULL\n        OR d.last_checked_at <= e.event_time\n    )\n\nSET\n    i.incident_status = 'RESOLVED',\n\n    i.device_status = 'UP',\n\n    i.resolved_at = e.event_time,\n\n    i.duration_seconds = TIMESTAMPDIFF(\n        SECOND,\n        i.opened_at,\n        e.event_time\n    ),\n\n    e.incident_id = i.incident_id,\n\n    e.processing_status = 'PROCESSED',\n\n    d.observed_status = 'UP',\n\n    d.current_status = 'UP',\n\n    d.last_status_change = e.event_time,\n\n    d.last_checked_at = e.event_time\n\nWHERE i.incident_id = $1\n\nAND e.event_id = $2\n\nAND e.source = $3\n\nAND e.is_recovery = 1\n\nAND e.event_time >= i.opened_at\n\nAND i.glpi_ticket_id = $4\n\nAND i.incident_status IN (\n    'OPEN',\n    'ACKNOWLEDGED',\n    'IN_PROGRESS'\n);\n",
+        "options": {
+          "queryReplacement": "=\n{{ $('Retrieve GLPI Ticket ID').first().json.incident_id }},{{ $('Normalize Database Response').first().json.event_id }},{{ $('Normalize Database Response').first().json.source }},{{ $('Retrieve GLPI Ticket ID').first().json.glpi_ticket_id }}\n"
+        }
+      },
+      "type": "n8n-nodes-base.mySql",
+      "typeVersion": 2.5,
+      "position": [
+        2288,
+        112
+      ],
+      "id": "ff4ecff3-57e9-441e-8d74-5424e63fc953",
+      "name": "Update Recovery in MySQL",
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT\n    event_id,\n    incident_id,\n    problem_event_id,\n    delivery_count,\n    processing_status,\n    is_recovery\nFROM incident_events\nWHERE source = $1\nAND event_id = $2\nLIMIT 1;",
+        "options": {
+          "queryReplacement": "=\n{{ $('Validate and Classify Incident').first().json.source }},{{ $('Validate and Classify Incident').first().json.event_id }}\n"
+        }
+      },
+      "type": "n8n-nodes-base.mySql",
+      "typeVersion": 2.5,
+      "position": [
+        688,
+        0
+      ],
+      "id": "d3df19c2-754e-46ac-a97e-6503755626ff",
+      "name": "Retrieve Event Record"
+    }
+  ],
+  "connections": {
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate and Classify Incident",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate and Classify Incident": {
+      "main": [
+        [
+          {
+            "node": "Process Incident in MySQL",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Process Incident in MySQL": {
+      "main": [
+        [
+          {
+            "node": "Retrieve Event Record",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Database Response": {
+      "main": [
+        [
+          {
+            "node": "Route Incident Action",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route Incident Action": {
+      "main": [
+        [
+          {
+            "node": "Register Incident",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Retrieve GLPI Ticket ID",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond to Webhook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare GLPI Ticket": {
+      "main": [
+        [
+          {
+            "node": "Get GLPI Access Token",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get GLPI Access Token": {
+      "main": [
+        [
+          {
+            "node": "Create GLPI Ticket",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create GLPI Ticket": {
+      "main": [
+        [
+          {
+            "node": "Extract GLPI Ticket ID",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract GLPI Ticket ID": {
+      "main": [
+        [
+          {
+            "node": "Save GLPI Ticket ID",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save GLPI Ticket ID": {
+      "main": [
+        [
+          {
+            "node": "Verify GLPI Ticket Link",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Ticket Creation Response": {
+      "main": [
+        [
+          {
+            "node": "Respond to Webhook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Retrieve GLPI Ticket ID": {
+      "main": [
+        [
+          {
+            "node": "Check Ticket Link",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Resolve GLPI Ticket": {
+      "main": [
+        [
+          {
+            "node": "Update Recovery in MySQL",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Recovery Response": {
+      "main": [
+        [
+          {
+            "node": "Respond to Webhook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get GLPI Recovery Token": {
+      "main": [
+        [
+          {
+            "node": "Resolve GLPI Ticket",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify GLPI Ticket Link": {
+      "main": [
+        [
+          {
+            "node": "Prepare Ticket Creation Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Ticket Link": {
+      "main": [
+        [
+          {
+            "node": "Get GLPI Recovery Token",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Handle Missing Ticket",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Handle Missing Ticket": {
+      "main": [
+        [
+          {
+            "node": "Respond to Webhook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Groq Chat Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "AI Incident Diagnosis",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI Incident Diagnosis": {
+      "main": [
+        [
+          {
+            "node": "Validate AI Diagnosis",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate AI Diagnosis": {
+      "main": [
+        [
+          {
+            "node": "Prepare GLPI Ticket",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Register Incident": {
+      "main": [
+        [
+          {
+            "node": "AI Incident Diagnosis",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Update Recovery in MySQL": {
+      "main": [
+        [
+          {
+            "node": "Prepare Recovery Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Retrieve Event Record": {
+      "main": [
+        [
+          {
+            "node": "Normalize Database Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "active": false
+}
