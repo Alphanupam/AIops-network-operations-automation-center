@@ -34,6 +34,48 @@ Zabbix uses its own PostgreSQL backend; GLPI and incident storage use separate s
 
 ## Network topology
 
+### End-user to core, router, switch and server connectivity (conceptual)
+
+This diagram explains the **intended enterprise-style traffic path** for an interviewer: employee devices connect through the access layer, the core aggregates connections, project routers and switches represent separate project segments, and web/application/database servers provide shared services. **Solid arrows are illustrative primary paths; dashed arrows show conceptual alternate connectivity or dependencies, not configured failover.**
+
+```mermaid
+flowchart TB
+    EU["End Users / Laptops<br/>(conceptual clients)"]
+    AS["ACCESS-SW-01<br/>172.18.40.11<br/>Access layer"]
+    C1["CORE-SW-01<br/>172.18.10.11"]
+    C2["CORE-SW-02<br/>172.18.10.12"]
+    AR["PRJ-ALPHA-RTR-01<br/>172.18.20.12"]
+    AW["PRJ-ALPHA-SW-01<br/>172.18.20.11"]
+    BR["PRJ-BETA-RTR-01<br/>172.18.30.12"]
+    BW["PRJ-BETA-SW-01<br/>172.18.30.11"]
+    WEB["WEB-SRV-01<br/>172.18.50.12"]
+    APP["APP-SRV-01<br/>172.18.50.11"]
+    DB["DB-SRV-01<br/>172.18.50.13"]
+
+    EU -->|"User access"| AS
+    AS -->|"Primary uplink concept"| C1
+    AS -.->|"Alternate uplink concept"| C2
+    C1 <-.->|"Core interconnect concept"| C2
+    C1 -->|"Project Alpha"| AR
+    C2 -.-> AR
+    AR --> AW
+    C2 -->|"Project Beta"| BR
+    C1 -.-> BR
+    BR --> BW
+    C1 -->|"Shared service access"| WEB
+    C2 -.-> WEB
+    WEB -->|"Application request concept"| APP
+    APP -->|"Database query concept"| DB
+    AW -.->|"Project service access"| APP
+    BW -.->|"Project service access"| APP
+```
+
+**Example user journey:** End user → Access switch → Core network → Web server → Application server → Database server. For project-specific network segments, a path can conceptually extend through a project router and switch.
+
+**What is actually running:** The ten monitored switch/router/server identities are Docker containers on the same bridge network. The switch/router containers do **not** forward user traffic, and there are no emulated end-user laptops, enforced network segments, or verified redundant data-plane paths. The connections above illustrate how a real enterprise network *could* be organized; they are **not** a measured live physical topology. The combined Zabbix core outage trigger correlates simultaneous loss of both core monitoring addresses and raises P1, but does not demonstrate network failover.
+
+### Actual Docker bridge connectivity
+
 ```mermaid
 flowchart TD
  B[Shared Docker bridge 172.18.0.0/16]
