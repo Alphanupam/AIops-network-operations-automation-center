@@ -118,6 +118,9 @@ erDiagram
 
 ## Live implementation screenshots
 
+> **Screenshot assets:** The images below are part of the prepared GitHub-ready ZIP but still need to be uploaded to the repository's `screenshots/` directory. Until then, GitHub will show broken image placeholders. The images capture different lab test times.
+
+
 Screenshots are from different test times; counts are not a single synchronized snapshot.
 
 ### Infrastructure Dashboard
@@ -147,6 +150,8 @@ Screenshots are from different test times; counts are not a single synchronized 
 ### Glpi Tickets
 
 ![glpi-tickets](screenshots/glpi-tickets.png)
+
+See also: [Detailed Zabbix monitoring, trigger correlation and webhook design](docs/zabbix-monitoring.md) · [Known limitations](docs/limitations.md).
 
 ## Testing the lab
 
